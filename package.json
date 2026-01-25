@@ -1,0 +1,28 @@
+{
+  "type": "module",
+  "name": "sahabatfiqhcrawler",
+  "version": "1.0.0",
+  "description": "Will pivot later on to BrightData,",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/taufiqqq/SahabatFiqhCrawler.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/taufiqqq/SahabatFiqhCrawler/issues"
+  },
+  "homepage": "https://github.com/taufiqqq/SahabatFiqhCrawler#readme",
+  "dependencies": {
+    "@sparticuz/chromium": "^143.0.4",
+    "dotenv": "^17.2.3",
+    "express": "^5.2.1",
+    "puppeteer": "^24.36.0",
+    "puppeteer-core": "^24.36.0"
+  }
+}
