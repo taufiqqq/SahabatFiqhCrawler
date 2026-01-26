@@ -1,6 +1,8 @@
 import express from "express";
 import dotenv from "dotenv";
-
+import fetch from "node-fetch";
+import fetchCookie from "fetch-cookie";
+import { CookieJar } from "tough-cookie";
 import puppeteer from "puppeteer-core";
 import chromium from "@sparticuz/chromium";
 
