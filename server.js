@@ -89,6 +89,64 @@ app.post("/scrape/bnm", async (req, res) => {
   }
 });
 
+app.post("/fetch", async (req, res) => {
+  const { url } = req.body;
+  if (!url) {
+    return res.status(400).json({ success: false, error: "URL is required" });
+  }
+
+  let browser;
+
+  try {
+    console.log("Fetching URL:", url);
+
+    if (IS_PROD) {
+      browser = await puppeteer.launch({
+        args: chromium.args,
+        defaultViewport: chromium.defaultViewport,
+        executablePath: await chromium.executablePath(),
+        headless: chromium.headless,
+      });
+    } else {
+      const puppeteerLocal = await import("puppeteer");
+      browser = await puppeteerLocal.default.launch({
+        headless: true,
+        defaultViewport: null,
+      });
+    }
+
+    const page = await browser.newPage();
+
+    // Set a realistic User-Agent to bypass potential blocks
+    await page.setUserAgent(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    );
+
+    const response = await page.goto(url, {
+      waitUntil: "networkidle0",
+      timeout: 60000,
+    });
+
+    if (!response || !response.ok()) {
+      throw new Error(
+        `Failed to fetch: ${response ? response.status() : "No response"}`
+      );
+    }
+
+    const contentType = response.headers()["content-type"];
+    const buffer = await response.buffer();
+
+    res.set("Content-Type", contentType || "application/pdf");
+    res.send(buffer);
+  } catch (err) {
+    console.error("Fetch Error:", err);
+    res.status(500).json({ success: false, error: err.message });
+  } finally {
+    if (browser) await browser.close();
+  }
+});
+
+
 /* ================= START SERVER (DEV ONLY) ================= */
 
 if (!IS_PROD) {
