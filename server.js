@@ -89,85 +89,57 @@ app.post("/scrape/bnm", async (req, res) => {
   }
 });
 
+const jar = new CookieJar();
+const cookieFetch = fetchCookie(fetch, jar);
+
 app.get("/fetch", async (req, res) => {
   const { url } = req.query;
 
-  if (!url) {
+  if (!url || typeof url !== "string") {
     return res.status(400).json({ success: false, error: "URL is required" });
   }
 
-  let browser;
-
   try {
-    console.log("Fetching via Puppeteer CDP:", url);
+    console.log("Priming session via HTML…");
 
-    if (IS_PROD) {
-      browser = await puppeteer.launch({
-        args: chromium.args,
-        defaultViewport: chromium.defaultViewport,
-        executablePath: await chromium.executablePath(),
-        headless: chromium.headless,
-      });
-    } else {
-      const puppeteerLocal = await import("puppeteer");
-      browser = await puppeteerLocal.default.launch({
-        headless: true,
-        defaultViewport: null,
-      });
-    }
-
-    const page = await browser.newPage();
-
-    await page.setUserAgent(
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-    );
-
-    const client = await page.target().createCDPSession();
-    await client.send("Page.enable");
-    await client.send("Network.enable");
-
-    let pdfBuffer = null;
-    let resolved = false;
-
-    client.on("Network.responseReceived", async params => {
-      try {
-        const { response, requestId } = params;
-        if (
-          response.mimeType === "application/pdf" ||
-          response.url.toLowerCase().endsWith(".pdf")
-        ) {
-          const data = await client.send("Network.getResponseBody", { requestId });
-          pdfBuffer = Buffer.from(
-            data.body,
-            data.base64Encoded ? "base64" : "utf8"
-          );
-          resolved = true;
-        }
-      } catch (e) {
-        console.error("CDP read error:", e);
-      }
+    // 1️⃣ PRIME SESSION (THIS IS THE MAGIC)
+    await cookieFetch("https://www.bnm.gov.my/", {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml",
+      },
     });
 
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
+    console.log("Fetching PDF with cookies:", url);
 
-    // wait up to 10s for PDF capture
-    const start = Date.now();
-    while (!resolved && Date.now() - start < 10000) {
-      await new Promise(r => setTimeout(r, 200));
+    // 2️⃣ FETCH PDF WITH SAME COOKIE JAR
+    const response = await cookieFetch(url, {
+      redirect: "follow",
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "application/pdf,application/octet-stream,*/*",
+        "Referer": "https://www.bnm.gov.my/",
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
     }
 
-    if (!pdfBuffer) {
-      throw new Error("PDF not captured via CDP");
-    }
+    const buffer = Buffer.from(await response.arrayBuffer());
 
-    res.set("Content-Type", "application/pdf");
-    res.set("Cache-Control", "no-store");
-    res.send(pdfBuffer);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Length", buffer.length);
+    res.send(buffer);
   } catch (err) {
     console.error("Fetch Error:", err);
-    res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (browser) await browser.close();
+    res.status(500).json({
+      success: false,
+      error: err.message || "PDF fetch failed",
+    });
   }
 });
 
