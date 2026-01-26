@@ -104,7 +104,7 @@ app.get("/fetch", async (req, res) => {
   try {
     console.log("Priming session via HTML…");
 
-    // 1️⃣ PRIME SESSION (THIS IS THE MAGIC)
+    // 1️⃣ PRIME SESSION
     await cookieFetch("https://www.bnm.gov.my/", {
       headers: {
         "User-Agent":
@@ -115,14 +115,15 @@ app.get("/fetch", async (req, res) => {
 
     console.log("Fetching PDF with cookies:", url);
 
-    // 2️⃣ FETCH PDF WITH SAME COOKIE JAR
+    // 2️⃣ FETCH PDF (RANGE IS THE KEY)
     const response = await cookieFetch(url, {
       redirect: "follow",
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "Accept": "application/pdf,application/octet-stream,*/*",
+        "Accept": "application/pdf",
         "Referer": "https://www.bnm.gov.my/",
+        "Range": "bytes=0-", // 🔑 REQUIRED FOR BNM
       },
     });
 
@@ -131,6 +132,11 @@ app.get("/fetch", async (req, res) => {
     }
 
     const buffer = Buffer.from(await response.arrayBuffer());
+    console.log("PDF bytes:", buffer.length);
+
+    if (buffer.length === 0) {
+      throw new Error("BNM returned empty PDF body");
+    }
 
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Cache-Control", "no-store");
