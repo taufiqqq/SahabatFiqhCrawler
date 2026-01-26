@@ -89,8 +89,9 @@ app.post("/scrape/bnm", async (req, res) => {
   }
 });
 
-app.post("/fetch", async (req, res) => {
-  const { url } = req.body;
+app.get("/fetch", async (req, res) => {
+  const { url } = req.query;
+
   if (!url) {
     return res.status(400).json({ success: false, error: "URL is required" });
   }
@@ -98,7 +99,7 @@ app.post("/fetch", async (req, res) => {
   let browser;
 
   try {
-    console.log("Fetching URL:", url);
+    console.log("Fetching via Puppeteer CDP:", url);
 
     if (IS_PROD) {
       browser = await puppeteer.launch({
@@ -117,27 +118,51 @@ app.post("/fetch", async (req, res) => {
 
     const page = await browser.newPage();
 
-    // Set a realistic User-Agent to bypass potential blocks
     await page.setUserAgent(
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
     );
 
-    const response = await page.goto(url, {
-      waitUntil: "networkidle0",
-      timeout: 60000,
+    const client = await page.target().createCDPSession();
+    await client.send("Page.enable");
+    await client.send("Network.enable");
+
+    let pdfBuffer = null;
+    let resolved = false;
+
+    client.on("Network.responseReceived", async params => {
+      try {
+        const { response, requestId } = params;
+        if (
+          response.mimeType === "application/pdf" ||
+          response.url.toLowerCase().endsWith(".pdf")
+        ) {
+          const data = await client.send("Network.getResponseBody", { requestId });
+          pdfBuffer = Buffer.from(
+            data.body,
+            data.base64Encoded ? "base64" : "utf8"
+          );
+          resolved = true;
+        }
+      } catch (e) {
+        console.error("CDP read error:", e);
+      }
     });
 
-    if (!response || !response.ok()) {
-      throw new Error(
-        `Failed to fetch: ${response ? response.status() : "No response"}`
-      );
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
+
+    // wait up to 10s for PDF capture
+    const start = Date.now();
+    while (!resolved && Date.now() - start < 10000) {
+      await new Promise(r => setTimeout(r, 200));
     }
 
-    const contentType = response.headers()["content-type"];
-    const buffer = await response.buffer();
+    if (!pdfBuffer) {
+      throw new Error("PDF not captured via CDP");
+    }
 
-    res.set("Content-Type", contentType || "application/pdf");
-    res.send(buffer);
+    res.set("Content-Type", "application/pdf");
+    res.set("Cache-Control", "no-store");
+    res.send(pdfBuffer);
   } catch (err) {
     console.error("Fetch Error:", err);
     res.status(500).json({ success: false, error: err.message });
@@ -145,6 +170,7 @@ app.post("/fetch", async (req, res) => {
     if (browser) await browser.close();
   }
 });
+
 
 
 /* ================= START SERVER (DEV ONLY) ================= */
