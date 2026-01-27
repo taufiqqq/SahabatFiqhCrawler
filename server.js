@@ -136,7 +136,7 @@ app.get("/fetch", async (req, res) => {
       "Accept": "application/pdf,application/xhtml+xml,text/html;q=0.9,*/*;q=0.8",
     });
 
-    // Speed-up: block images/fonts (not required, but helps)
+    // Optional speed-up
     await page.setRequestInterception(true);
     page.on("request", (req) => {
       const type = req.resourceType();
@@ -154,30 +154,26 @@ app.get("/fetch", async (req, res) => {
     const navResp = await page.goto(pdfUrl, { waitUntil: "networkidle2", timeout: 60000 });
 
     let buffer;
-    let statusCode = 0;
-    let headers = {};
-
     if (navResp) {
-      statusCode = navResp.status();
-      headers = navResp.headers();
+      const statusCode = navResp.status();
+      const headers = navResp.headers();
       const ctype = headers["content-type"] || "";
       console.log("goto() response:", statusCode, ctype);
 
       if (navResp.ok() && /application\/pdf/i.test(ctype)) {
-        // Some servers stream; give them a tiny tick
-        await page.waitForTimeout(50);
+        // tiny tick for streaming servers
+        await sleep(50);
         buffer = await navResp.buffer();
         console.log("PDF bytes (goto):", buffer.length);
       } else {
         console.log("goto() not a pdf or not ok; falling back to in-page fetch…");
       }
     } else {
-      console.log("goto() returned null (likely Content-Disposition: attachment); falling back to in-page fetch…");
+      console.log("goto() returned null (likely attachment); falling back to in-page fetch…");
     }
 
-    // 3) If buffer still empty/undefined → in-page fetch with credentials
+    // 3) If buffer empty → in-page fetch with/without Range
     if (!buffer || buffer.length === 0) {
-      // Helper to do in-page fetch with/without Range
       async function fetchInPage(useRange) {
         return await page.evaluate(async (u, useRange) => {
           const headers = {};
@@ -187,7 +183,6 @@ app.get("/fetch", async (req, res) => {
             method: "GET",
             credentials: "include",
             headers,
-            // You can't set Referer header directly; use these hints
             referrer: "https://www.bnm.gov.my/",
             referrerPolicy: "strict-origin-when-cross-origin",
           });
@@ -212,7 +207,6 @@ app.get("/fetch", async (req, res) => {
 
       console.log("In-page fetch WITHOUT Range…");
       const first = await fetchInPage(false);
-
       console.log("fetch meta:", first.meta);
       if (first.errorText) console.warn("fetch error text (no-range):", first.errorText?.slice(0, 200));
 
@@ -222,7 +216,6 @@ app.get("/fetch", async (req, res) => {
       } else {
         console.log("In-page fetch with Range bytes=0- …");
         const second = await fetchInPage(true);
-
         console.log("fetch meta:", second.meta);
         if (second.errorText) console.warn("fetch error text (range):", second.errorText?.slice(0, 200));
 
@@ -252,6 +245,7 @@ app.get("/fetch", async (req, res) => {
     try { if (browser) await browser.close(); } catch {}
   }
 });
+
 
 /* ================= START SERVER (DEV ONLY) ================= */
 
