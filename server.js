@@ -105,8 +105,12 @@ app.get("/fetch", async (req, res) => {
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  // Simple exponential backoff with jitter: base=600ms, max ~3.2s
+  const backoff = (attempt) =>
+    Math.min(600 * Math.pow(2, attempt) + Math.random() * 200, 3200);
+
   try {
-    // Launch browser
+    // --- Launch Browser (same as your code) ---
     if (IS_PROD) {
       browser = await puppeteer.launch({
         args: chromium.args,
@@ -133,130 +137,117 @@ app.get("/fetch", async (req, res) => {
       "Accept": "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
     });
 
+    // 1) Prime origin and give cookies a tiny moment to settle
     const ORIGIN = "https://www.bnm.gov.my/";
     await page.goto(ORIGIN, { waitUntil: "domcontentloaded", timeout: 60000 });
-    await sleep(120);
+    await sleep(150); // small but effective
 
-    // Warm the PDF URL once (dom only) to let the origin/CDN set cookies/redirect state
-    try {
-      await page.goto(pdfUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-      await sleep(120);
-    } catch (e) {
-      // non-fatal; continue
-    }
-
-    // Collect cookies that apply to the PDF URL
+    // 2) Collect cookies for the PDF host
     const cookies = await page.cookies(pdfUrl);
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
 
-    const baseHeaders = {
+    // 3) Headers (start WITH Range; we’ll retry without if empty)
+    const headersWithRange = {
       "User-Agent": USER_AGENT,
       "Accept": "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
       "Referer": ORIGIN,
       "Range": "bytes=0-",
       "Accept-Language": "en-US,en;q=0.9",
-      "Accept-Encoding": "identity",
-      "Connection": "keep-alive",
       ...(cookieHeader ? { Cookie: cookieHeader } : {}),
     };
+    const { Range, ...headersNoRange } = headersWithRange;
 
-    // Manual redirect-following with retries
-    async function followWithHeaders(url, headers, maxHops = 5) {
-      let currentUrl = url;
-      let resp = await fetch(currentUrl, { method: "GET", headers, redirect: "manual" });
-      let hops = 0;
+    // Helper to do one fetch attempt (with/without Range)
+    const doOneAttempt = async (useRange) => {
+      const hdrs = useRange ? headersWithRange : headersNoRange;
 
-      while ([301, 302, 303, 307, 308].includes(resp.status) && hops < maxHops) {
-        const loc = resp.headers.get("location");
-        if (!loc) break;
-        currentUrl = new URL(loc, currentUrl).toString();
-        resp = await fetch(currentUrl, { method: "GET", headers, redirect: "manual" });
-        hops++;
-      }
-      return resp;
-    }
-
-    // Try streaming approach with a couple of retries for transient errors
-    let finalResp;
-    let attempts = 0;
-    const maxAttempts = 3;
-    let lastErr;
-
-    while (attempts < maxAttempts) {
-      try {
-        finalResp = await followWithHeaders(pdfUrl, baseHeaders, 5);
-        if (finalResp.ok || finalResp.status === 206) break;
-
-        if ([429, 500, 502, 503, 504].includes(finalResp.status)) {
-          throw new Error(`Transient HTTP ${finalResp.status}`);
-        } else {
-          throw new Error(`HTTP ${finalResp.status}`);
-        }
-      } catch (e) {
-        lastErr = e;
-        await sleep(Math.min(1500 * Math.pow(2, attempts) + Math.random() * 250, 7000));
-      }
-      attempts++;
-    }
-
-    if (finalResp && (finalResp.ok || finalResp.status === 206)) {
-      // Stream to client
-      const contentType = finalResp.headers.get("content-type") || "application/pdf";
-      res.setHeader("Content-Type", contentType);
-      res.setHeader("Cache-Control", "no-store");
-      const len = finalResp.headers.get("content-length");
-      if (len) res.setHeader("Content-Length", len);
-
-      // ReadableStream → Node stream
-      const reader = finalResp.body.getReader();
-      res.on("close", () => {
-        try { reader.cancel(); } catch {}
+      let response = await fetch(pdfUrl, {
+        method: "GET",
+        headers: hdrs,
+        redirect: "follow", // acceptable here; we keep it simple
       });
 
-      async function pump() {
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!res.write(Buffer.from(value))) {
-              await new Promise((r) => res.once("drain", r));
-            }
-          }
-          res.end();
-        } catch (e) {
-          console.error("Streaming error:", e);
-          try { res.destroy(e); } catch {}
+      // If 301/302 and the environment dropped headers, try one manual follow
+      if (!response.ok && (response.status === 301 || response.status === 302)) {
+        const loc = response.headers.get("location");
+        if (loc) {
+          response = await fetch(new URL(loc, pdfUrl).toString(), {
+            method: "GET",
+            headers: hdrs,
+            redirect: "follow",
+          });
         }
       }
-      await pump();
 
-      // If nothing was written (very rare), fallback to puppeteer buffer
-      if (!res.writableEnded) {
-        throw new Error("Stream did not complete");
+      if (!response.ok) {
+        // Bubble transient errors to trigger outer retry
+        if ([429, 500, 502, 503, 504].includes(response.status)) {
+          throw new Error(`Transient HTTP ${response.status}`);
+        }
+        throw new Error(`HTTP ${response.status}`);
       }
-      return;
+
+      const contentType = response.headers.get("content-type") || "application/pdf";
+      const ab = await response.arrayBuffer();
+      const buffer = Buffer.from(ab);
+      return { buffer, contentType };
+    };
+
+    // 4) Up to 3 attempts total with exponential backoff
+    // Each attempt:
+    //   - Try WITH Range
+    //   - If empty, small delay + retry once WITHOUT Range
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        // Try WITH Range
+        let { buffer, contentType } = await doOneAttempt(true);
+
+        if (!buffer || buffer.length === 0) {
+          console.warn("Empty body with Range; retrying without Range…");
+          await sleep(150);
+          const r2 = await doOneAttempt(false);
+          buffer = r2.buffer;
+          // keep first contentType if present; else use r2
+          if (!contentType) contentType = r2.contentType;
+
+          if (!buffer || buffer.length === 0) {
+            throw new Error("Empty PDF body after no-Range retry");
+          }
+        }
+
+        // Success
+        res.setHeader("Content-Type", contentType);
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("Content-Length", buffer.length);
+        return res.send(buffer);
+      } catch (err) {
+        lastErr = err;
+        // Only sleep/backoff if we’re going to try again
+        if (attempt < 2) {
+          const wait = backoff(attempt);
+          console.warn(`Attempt ${attempt + 1} failed (${err.message}). Retrying in ${wait}ms…`);
+          await sleep(wait);
+          // before next attempt, give cookies a chance (tiny settle again)
+          await sleep(120);
+          continue;
+        }
+      }
     }
 
-    // Fallback: Puppeteer does full navigation and buffers
-    const navResp = await page.goto(pdfUrl, { waitUntil: "networkidle2", timeout: 60000 });
-    if (!navResp || !navResp.ok()) {
-      throw new Error(`Puppeteer goto failed: ${navResp ? navResp.status() : "no response"}`);
-    }
-    const buf = await navResp.buffer();
-    if (!buf || buf.length === 0) {
-      throw new Error("Empty PDF body (puppeteer fallback)");
-    }
-    res.setHeader("Content-Type", navResp.headers()["content-type"] || "application/pdf");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("Content-Length", buf.length);
-    res.end(buf);
+    // If all attempts failed, throw last error
+    throw lastErr || new Error("Unknown error");
 
   } catch (err) {
     console.error("Cookie-assisted PDF Fetch Error:", err);
-    res.status(500).json({
-      success: false,
-      error: err.message || "PDF fetch failed",
-    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        error: err.message || "PDF fetch failed",
+      });
+    } else {
+      try { res.end(); } catch {}
+    }
   } finally {
     try { if (page) await page.close(); } catch {}
     try { if (browser) await browser.close(); } catch {}
