@@ -103,6 +103,10 @@ app.get("/fetch", async (req, res) => {
 
   let browser;
   let page;
+  let client; // CDP session
+
+  // tiny helper
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   try {
     console.log("ENV:", process.env.NODE_ENV);
@@ -120,122 +124,167 @@ app.get("/fetch", async (req, res) => {
       console.log("DEV: Local Chrome");
       const puppeteerLocal = await import("puppeteer");
       browser = await puppeteerLocal.default.launch({
-        headless: false,
+        headless: false, // same as your scrape route
         defaultViewport: null,
       });
     }
 
     page = await browser.newPage();
 
+    // UA + accept
     await page.setUserAgent(
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
     );
-
     await page.setExtraHTTPHeaders({
       "Accept": "application/pdf,application/xhtml+xml,text/html;q=0.9,*/*;q=0.8",
     });
 
-    // Optional speed-up
+    // (Optional) block heavy resources
     await page.setRequestInterception(true);
     page.on("request", (req) => {
       const type = req.resourceType();
-      if (["image", "stylesheet", "font"].includes(type)) req.abort();
+      if (["image", "font", "stylesheet"].includes(type)) req.abort();
       else req.continue();
     });
 
-    // 1) Prime cookies on origin
+    // 1) Prime same-origin cookies/session
     const ORIGIN_PRIME = "https://www.bnm.gov.my/";
     console.log("Priming origin:", ORIGIN_PRIME);
     await page.goto(ORIGIN_PRIME, { waitUntil: "domcontentloaded", timeout: 60000 });
 
-    // 2) Try direct navigation to the PDF
+    // 2) Create a CDP session and enable Network
+    client = await page.target().createCDPSession();
+    await client.send("Network.enable");
+
+    // If you know the endpoint needs Range, uncomment this to apply to *navigation* request too
+    // NOTE: This sets the header for *all* subsequent requests from this page.
+    // await client.send("Network.setExtraHTTPHeaders", {
+    //   headers: { "Range": "bytes=0-" }
+    // });
+
+    // 3) Capture the right responseId for the target PDF request
+    let targetRequestId = null;
+    let contentTypeSeen = "";
+    let statusSeen = 0;
+
+    client.on("Network.responseReceived", (evt) => {
+      const resp = evt.response;
+      const url = resp.url || "";
+      const ctype = (resp.headers && resp.headers["content-type"]) || "";
+      // Match the PDF URL (can be strict equality; adjust if redirects)
+      if (url === pdfUrl || (url.startsWith(pdfUrl) && /application\/pdf/i.test(ctype))) {
+        targetRequestId = evt.requestId;
+        contentTypeSeen = ctype;
+        statusSeen = resp.status;
+        console.log("Matched PDF response:", { url, status: resp.status, contentType: ctype });
+      }
+    });
+
+    // 4) Trigger the request
+    // Prefer navigation first; some servers serve via attachment and goto() returns null
     console.log("Navigating to PDF:", pdfUrl);
-    const navResp = await page.goto(pdfUrl, { waitUntil: "networkidle2", timeout: 60000 });
+    try {
+      await page.goto(pdfUrl, { waitUntil: "networkidle2", timeout: 60000 });
+    } catch (e) {
+      // If navigation throws (e.g., download/attachment), we’ll still catch via Network events
+      console.warn("Navigation error (likely attachment):", e.message);
+    }
+
+    // Give Chrome a moment to fire network events
+    await sleep(200);
+
+    // If we still haven't seen the response, try an iframe load (triggers a normal GET without JS fetch/CORS)
+    if (!targetRequestId) {
+      console.log("No matching response via navigation, trying iframe injection…");
+      await page.evaluate((u) => {
+        const ifr = document.createElement("iframe");
+        ifr.src = u;
+        ifr.style.display = "none";
+        document.body.appendChild(ifr);
+      }, pdfUrl);
+
+      // Wait up to 10s for responseReceived to fire
+      const startedAt = Date.now();
+      while (!targetRequestId && Date.now() - startedAt < 10000) {
+        await sleep(200);
+      }
+    }
+
+    if (!targetRequestId) {
+      throw new Error("Could not observe PDF response (no requestId).");
+    }
+
+    // 5) Read the body via CDP (bypasses CORS/in-page fetch issues)
+    const bodyResult = await client.send("Network.getResponseBody", {
+      requestId: targetRequestId,
+    });
 
     let buffer;
-    if (navResp) {
-      const statusCode = navResp.status();
-      const headers = navResp.headers();
-      const ctype = headers["content-type"] || "";
-      console.log("goto() response:", statusCode, ctype);
-
-      if (navResp.ok() && /application\/pdf/i.test(ctype)) {
-        // tiny tick for streaming servers
-        await sleep(50);
-        buffer = await navResp.buffer();
-        console.log("PDF bytes (goto):", buffer.length);
-      } else {
-        console.log("goto() not a pdf or not ok; falling back to in-page fetch…");
-      }
+    if (bodyResult.base64Encoded) {
+      buffer = Buffer.from(bodyResult.body, "base64");
     } else {
-      console.log("goto() returned null (likely attachment); falling back to in-page fetch…");
+      // Rare for PDFs, but handle text fallback
+      buffer = Buffer.from(bodyResult.body, "utf-8");
     }
 
-    // 3) If buffer empty → in-page fetch with/without Range
     if (!buffer || buffer.length === 0) {
-      async function fetchInPage(useRange) {
-        return await page.evaluate(async (u, useRange) => {
-          const headers = {};
-          if (useRange) headers["Range"] = "bytes=0-";
+      // Some endpoints demand Range for non-empty content – retry by forcing Range and re-request
+      console.warn("Empty body; retrying with Range: bytes=0- …");
 
-          const res = await fetch(u, {
-            method: "GET",
-            credentials: "include",
-            headers,
-            referrer: "https://www.bnm.gov.my/",
-            referrerPolicy: "strict-origin-when-cross-origin",
-          });
+      // Set Range header for *subsequent* requests
+      await client.send("Network.setExtraHTTPHeaders", {
+        headers: { "Range": "bytes=0-" },
+      });
 
-          const meta = {
-            ok: res.ok,
-            status: res.status,
-            statusText: res.statusText,
-            headers: Array.from(res.headers.entries()),
-          };
+      // Trigger again via iframe (so we don’t fight navigation state)
+      await page.evaluate((u) => {
+        const ifr = document.createElement("iframe");
+        ifr.src = u + (u.includes("?") ? "&" : "?") + "_t=" + Date.now();
+        ifr.style.display = "none";
+        document.body.appendChild(ifr);
+      }, pdfUrl);
 
-          if (!res.ok) {
-            const text = await res.text().catch(() => "");
-            return { meta, bytes: null, errorText: text || "non-ok response" };
-          }
-
-          const ab = await res.arrayBuffer();
-          const u8 = new Uint8Array(ab);
-          return { meta, bytes: Array.from(u8), errorText: null };
-        }, pdfUrl, useRange);
-      }
-
-      console.log("In-page fetch WITHOUT Range…");
-      const first = await fetchInPage(false);
-      console.log("fetch meta:", first.meta);
-      if (first.errorText) console.warn("fetch error text (no-range):", first.errorText?.slice(0, 200));
-
-      if (first.bytes && first.bytes.length > 0) {
-        buffer = Buffer.from(first.bytes);
-        console.log("PDF bytes (in-page, no-range):", buffer.length);
-      } else {
-        console.log("In-page fetch with Range bytes=0- …");
-        const second = await fetchInPage(true);
-        console.log("fetch meta:", second.meta);
-        if (second.errorText) console.warn("fetch error text (range):", second.errorText?.slice(0, 200));
-
-        if (second.bytes && second.bytes.length > 0) {
-          buffer = Buffer.from(second.bytes);
-          console.log("PDF bytes (in-page, range):", buffer.length);
+      // Wait for another response for the same URL
+      let retryRequestId = null;
+      client.on("Network.responseReceived", (evt) => {
+        const resp = evt.response;
+        const url = resp.url || "";
+        const ctype = (resp.headers && resp.headers["content-type"]) || "";
+        if (url.startsWith(pdfUrl) && /application\/pdf/i.test(ctype)) {
+          retryRequestId = evt.requestId;
+          console.log("Matched PDF response (retry):", { url, status: resp.status, contentType: ctype });
         }
+      });
+
+      const retryStart = Date.now();
+      while (!retryRequestId && Date.now() - retryStart < 10000) {
+        await sleep(200);
       }
+
+      if (!retryRequestId) {
+        throw new Error("Retry with Range did not capture a response.");
+      }
+
+      const retryBody = await client.send("Network.getResponseBody", {
+        requestId: retryRequestId,
+      });
+      buffer = retryBody.base64Encoded
+        ? Buffer.from(retryBody.body, "base64")
+        : Buffer.from(retryBody.body, "utf-8");
     }
 
     if (!buffer || buffer.length === 0) {
-      throw new Error("Empty PDF body after all strategies");
+      throw new Error("Empty PDF body after CDP strategies");
     }
 
-    res.setHeader("Content-Type", "application/pdf");
+    // Content type: if we saw it, set it; else default to PDF
+    res.setHeader("Content-Type", /pdf/i.test(contentTypeSeen) ? contentTypeSeen : "application/pdf");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Length", buffer.length);
     res.send(buffer);
   } catch (err) {
-    console.error("Puppeteer PDF Fetch Error:", err);
+    console.error("CDP PDF Fetch Error:", err);
     res.status(500).json({
       success: false,
       error: err.message || "PDF fetch failed",
@@ -245,7 +294,6 @@ app.get("/fetch", async (req, res) => {
     try { if (browser) await browser.close(); } catch {}
   }
 });
-
 
 /* ================= START SERVER (DEV ONLY) ================= */
 
