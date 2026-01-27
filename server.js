@@ -62,12 +62,13 @@ app.post("/scrape/bnm", async (req, res) => {
     while (true) {
       console.log("Page", pageNum);
 
-      const pageData = await page.$$eval('a[href^="/documents/"]', els =>
-        els.map(el => ({
-          title: el.innerText.trim(),
-          url: "https://www.bnm.gov.my" + el.getAttribute("href"),
-        }))
+      const pageData = await page.$$eval('a[href*="/documents/"]', els =>
+      els.map(el => ({
+        title: el.innerText.trim(),
+        url: el.href, // auto-resolves to full https://www.bnm.gov.my/...
+      }))
       );
+
 
       results.push(...pageData);
 
